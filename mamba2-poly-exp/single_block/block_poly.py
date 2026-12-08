@@ -26,10 +26,13 @@ PolyOps), fitted to ranges measured by the EXACT model on wikitext-2 train:
 in plaintext and can compute exactly. The layers before --layer also stay exact,
 so the input to this block is the same in both scripts.
 
-CALIBRATION. The fits need every operator's input range. By default this reuses
-Phase A's cache, allpoly/results/calib.pt (64 x 2048 wikitext-2 train tokens). If
-it is missing, it is computed (slow on CPU: the full model over 131k tokens) and
-saved there.
+CALIBRATION. The fits need every operator's input range. If Phase A's cache
+allpoly/results/calib.pt exists (64 x 2048 wikitext-2 train tokens, all layers)
+it is used. Otherwise only layers 0..--layer are measured, with a progress line
+per block, and cached as single_block/results/calib_upto_layer<L>_<B>x<len>.pt,
+so later runs start immediately. --calib-blocks lowers the cost (fewer tokens
+means narrower ranges and more inputs outside them: watch "outside the fitted
+interval").
 """
 from __future__ import annotations
 
@@ -42,25 +45,62 @@ from einops import rearrange
 from common import (ROOT, RESULTS, banner, base_parser, block_input, check_mixer, compare,
                     conv_preact, get_ids, load, report, sequential_scan, split_proj)
 
-from allpoly.forward import PolyOps, calibrate, load_calibration, save_calibration
+from allpoly.forward import PolyOps, load_calibration, save_calibration
 from allpoly.ops import cheb_depth
 
 REPLACED = ("exp", "softplus", "silu_conv", "silu_norm", "norm_pre", "norm_gated")
 
 
+@torch.no_grad()
+def calibrate_up_to(model, blocks, layer, device):
+    """Measure every operator's input range for layers 0..`layer` only.
+
+    Same recording as allpoly.forward.calibrate (ExactOps, exact operators), but it
+    stops after the studied block instead of running all 24 layers: for --layer 0
+    that is ~1/24 of the work. PolyOps then fits polynomials for these layers only.
+    """
+    import time
+    from allpoly.forward import ExactOps
+    from real_mamba.patch import mamba2_reference_forward
+    ops = ExactOps(record=True)
+    bb = model.backbone
+    t0 = time.time()
+    for i in range(blocks.shape[0]):
+        hidden = bb.embedding(blocks[i:i + 1].to(device)).float()
+        residual = None
+        for j in range(layer + 1):
+            blk = bb.layers[j]
+            residual = hidden if residual is None else residual + hidden
+            h = ops.norm(j, "norm_pre", residual, blk.norm.weight, blk.norm.eps)
+            hidden = mamba2_reference_forward(
+                blk.mixer, h, ops.transition(j),
+                gated_norm_override=ops.gated_norm(j, blk.mixer),
+                gate_collector=ops.gate_collector, collector=ops.collector).float()
+        el = time.time() - t0
+        print(f"[calib] block {i + 1}/{blocks.shape[0]}  {el:.0f}s elapsed, "
+              f"~{el / (i + 1) * (blocks.shape[0] - i - 1):.0f}s left", flush=True)
+    return ops
+
+
 def get_calibration(model, args):
+    """Phase A's full calibration if it is available; otherwise measure layers 0..L
+    and cache that under single_block/results/."""
     path = Path(args.calib_cache)
     if path.exists():
         print(f"[calib] loaded {path}")
         return load_calibration(path)
+    local = RESULTS / f"calib_upto_layer{args.layer}_{args.calib_blocks}x{args.calib_len}.pt"
+    if local.exists():
+        print(f"[calib] loaded {local}")
+        return load_calibration(local)
     from real_mamba.data import get_blocks
-    print(f"[calib] {path} not found: calibrating on {args.calib_blocks} x {args.calib_len} "
-          f"wikitext-2 TRAIN tokens with the exact model (slow on CPU)")
+    print(f"[calib] {path} not found: measuring layers 0..{args.layer} on {args.calib_blocks} x "
+          f"{args.calib_len} wikitext-2 TRAIN tokens (cached afterwards, so this runs once)")
     blocks = get_blocks("wikitext2", "train", args.calib_len, verbose=False)[0][: args.calib_blocks]
-    calib = calibrate(model, blocks, args.device)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    save_calibration(calib, path)
-    print(f"[calib] saved {path}")
+    calib = calibrate_up_to(model, blocks, args.layer, args.device)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    save_calibration(calib, local)
+    print(f"[calib] saved {local}")
     return calib
 
 

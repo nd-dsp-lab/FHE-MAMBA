@@ -16,9 +16,12 @@ python single_block/block_exact.py --layer 0 --seq-len 64
 python single_block/block_poly.py --layer 0 --seq-len 64 --exact-ref single_block/results/exact_layer0.pt
 ```
 
-`block_poly.py` fits to Phase A's calibration, `allpoly/results/calib.pt`. Copy it there
-or point `--calib-cache` at it; if it is missing it is recomputed (64 × 2048 wikitext-2
-train tokens through the full exact model: slow on CPU, a few minutes on a GPU).
+`block_poly.py` fits each polynomial to measured input ranges. If Phase A's
+`allpoly/results/calib.pt` is present it is used (it is not in git; it lives in the
+checkout where Phase A was run). Otherwise the script measures only layers 0..`--layer`
+on 64 × 2048 wikitext-2 train tokens, printing progress per block, and caches the result
+in `results/calib_upto_layer<L>_64x2048.pt`, so it runs once per layer.
+`--calib-blocks 16` is ~4× faster but gives narrower ranges (watch "outside the fitted interval").
 The default degrees are `allpoly`'s (exp 4, softplus Q 13, SiLU 27/27, 1/√ guess 27 + Newton);
 set `--degree-*` to what Phase A/B chose.
 
