@@ -44,7 +44,7 @@ struct Act {                      // a float32 activation, like the Python tenso
 
 static const char MAGIC[] = "SBLK1\n";
 
-static std::map<string, Tensor> load(const string& path) {
+static inline std::map<string, Tensor> load(const string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
     char magic[6];
@@ -84,7 +84,7 @@ static std::map<string, Tensor> load(const string& path) {
     return out;
 }
 
-static void save(const string& path, const std::map<string, Act>& acts) {
+static inline void save(const string& path, const std::map<string, Act>& acts) {
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot write " + path);
     f.write(MAGIC, 6);
@@ -122,13 +122,13 @@ struct Store {
 // ---------------------------------------------------------------------------
 // Printing: the same lines as common.py's report / compare / banner
 // ---------------------------------------------------------------------------
-static string shape_str(const vector<int64_t>& s) {
+static inline string shape_str(const vector<int64_t>& s) {
     string out = "(";
     for (size_t i = 0; i < s.size(); ++i) out += (i ? ", " : "") + std::to_string(s[i]);
     return out + (s.size() == 1 ? ",)" : ")");
 }
 
-static void report(const string& tag, const Act& a, int n_show) {
+static inline void report(const string& tag, const Act& a, int n_show) {
     double mn = INFINITY, mx = -INFINITY, sum = 0.0;
     for (float x : a.v) { mn = std::min(mn, (double)x); mx = std::max(mx, (double)x); sum += x; }
     const double n = static_cast<double>(a.numel());
@@ -150,7 +150,7 @@ static void report(const string& tag, const Act& a, int n_show) {
 
 struct Err { double max_abs = 0, mean_abs = 0, rel_l2 = 0; bool ok = false; };
 
-static Err compare(const string& tag, const Act& a, const Tensor& ref) {
+static inline Err compare(const string& tag, const Act& a, const Tensor& ref) {
     Err e;
     if (ref.numel() != a.numel()) {
         std::printf("      %s: shape mismatch %s vs %s -- skipped\n", tag.c_str(),
@@ -174,7 +174,7 @@ static Err compare(const string& tag, const Act& a, const Tensor& ref) {
     return e;
 }
 
-static void banner(const string& text) {
+static inline void banner(const string& text) {
     const string bar(88, '=');
     std::printf("\n%s\n%s\n%s\n", bar.c_str(), text.c_str(), bar.c_str());
 }
@@ -183,7 +183,7 @@ static void banner(const string& text) {
 // Linear algebra on (L, C) activations
 // ---------------------------------------------------------------------------
 // y[l, o] = sum_i x[l, i] * W[o, i]   (nn.Linear, no bias), double accumulation
-static Act linear(const Act& x, const vector<float>& W, int64_t out_dim) {
+static inline Act linear(const Act& x, const vector<float>& W, int64_t out_dim) {
     const int64_t in_dim = x.last(), L = static_cast<int64_t>(x.numel()) / in_dim;
     vector<int64_t> shape = x.shape;
     shape.back() = out_dim;
@@ -200,7 +200,7 @@ static Act linear(const Act& x, const vector<float>& W, int64_t out_dim) {
 }
 
 // columns [c0, c0 + width) of an (..., C) activation
-static Act cols(const Act& x, int64_t c0, int64_t width) {
+static inline Act cols(const Act& x, int64_t c0, int64_t width) {
     const int64_t C = x.last(), rows = static_cast<int64_t>(x.numel()) / C;
     vector<int64_t> shape = x.shape;
     shape.back() = width;
@@ -211,7 +211,7 @@ static Act cols(const Act& x, int64_t c0, int64_t width) {
 }
 
 // v = mean(x^2, last dim) + eps, shape (..., 1)
-static Act mean_sq(const Act& x, float eps) {
+static inline Act mean_sq(const Act& x, float eps) {
     const int64_t C = x.last(), rows = static_cast<int64_t>(x.numel()) / C;
     vector<int64_t> shape = x.shape;
     shape.back() = 1;
@@ -228,7 +228,7 @@ static Act mean_sq(const Act& x, float eps) {
 }
 
 // out = x * r * w   (r per row, w per channel)
-static Act scale_rows(const Act& x, const Act& r, const vector<float>& w) {
+static inline Act scale_rows(const Act& x, const Act& r, const vector<float>& w) {
     const int64_t C = x.last();
     Act y{x.shape, vector<float>(x.numel())};
     for (size_t i = 0; i < x.numel(); ++i) y.v[i] = x.v[i] * r.v[i / C] * w[i % C];
@@ -240,7 +240,7 @@ static Act scale_rows(const Act& x, const Act& r, const vector<float>& w) {
 // ---------------------------------------------------------------------------
 // depthwise causal conv1d WITHOUT its activation (nn_ref.causal_conv1d_preact_ref):
 // out[t, c] = bias[c] + sum_k w[c, k] * x[t + k - (d_conv - 1), c], zero before t = 0
-static Act causal_conv(const Act& xBC, const vector<float>& wc, const vector<float>& bc, int64_t d_conv) {
+static inline Act causal_conv(const Act& xBC, const vector<float>& wc, const vector<float>& bc, int64_t d_conv) {
     const int64_t conv_dim = xBC.last(), L = static_cast<int64_t>(xBC.numel()) / conv_dim;
     Act xBC_pre{xBC.shape, vector<float>(xBC.numel())};
     for (int64_t t = 0; t < L; ++t)
@@ -258,7 +258,7 @@ static Act causal_conv(const Act& xBC, const vector<float>& wc, const vector<flo
 // common.sequential_scan: h_t = a_t h_{t-1} + Delta_t x_t B_t^T ;  y_t = h_t C_t + D x_t
 // x (1, L, H*P), dt and a (1, L, H), Bm and Cm (1, L, G*N). Returns y (1, L, H*P);
 // the final state (1, H, P, N) goes to *final_state if given. No exp inside.
-static Act sequential_scan(const Act& xs, const Act& dt, const Act& a, const Act& Bm, const Act& Cm,
+static inline Act sequential_scan(const Act& xs, const Act& dt, const Act& a, const Act& Bm, const Act& Cm,
                            const vector<float>& D, int64_t H, int64_t P, int64_t N, int64_t G,
                            Act* final_state = nullptr) {
     const int64_t d_ssm = H * P, L = static_cast<int64_t>(xs.numel()) / d_ssm, rep = H / G;
