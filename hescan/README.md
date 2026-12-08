@@ -178,6 +178,16 @@ hescan/gpu_setup.sh test           # toy-N sweep: CPU, then GPU checked against 
 hescan/gpu_setup.sh bench          # N=2^15 / 2^16, CPU vs GPU on the same packet
 ```
 
+If `hescan/gpu_setup.sh check` fails with `no nvcc at /usr/lib/cuda//bin: install the CUDA toolkit or set CUDA_PATH gcc 11, cmake 4.3.2`, run:
+```bash
+echo "CUDA_PATH=$CUDA_PATH CUDA_HOME=$CUDA_HOME"; which -a nvcc; nvcc --version; ls -d /usr/local/cuda* 2>/dev/null
+```
+If a 12.x toolkit exists somewhere, point the script at it:
+```bash
+export CUDA_PATH=/usr/local/cuda-12.x
+```
+If not, install a 12.x CUDA toolkit
+
 Variables at the top of `gpu_setup.sh` change the install location (`FHE_PREFIX`), the toolkit
 (`CUDA_PATH`) and the target architectures (`HESCAN_CUDA_ARCH`, default `auto`). By hand, the
 HEScan part is:
