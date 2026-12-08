@@ -20,6 +20,11 @@ with the SAME code and the SAME flags as block_poly.py, and writes:
         --exact-ref single_block/results/exact_layer0.pt \
         --poly-ref  single_block/results/poly_layer0.pt
     ./single_block/block_poly single_block/results/export_layer0.bin
+    ./single_block/block_exact single_block/results/export_layer0.bin
+
+For block_exact.cpp alone, --no-polys skips calibration and fitting (no p.* tensors):
+    python single_block/export_block.py --layer 0 --no-polys \
+        --exact-ref single_block/results/exact_layer0.pt
 
 Polynomial flags (--degree-*, --margin, --invsqrt, ...) must match the block_poly.py
 run given as --poly-ref, or the pyref comparison measures a different fit.
@@ -102,11 +107,48 @@ def inv_sqrt(prefix, m) -> dict:
             f"{prefix}.final_rel_err": np.float64(m.final_rel_err_on_grid)}
 
 
+def fitted_polys(model, args, L) -> dict:
+    """The same calibration and fit block_poly.py makes, as p.* tensors."""
+    calib = get_calibration(model, args)
+    ops = PolyOps(calib, GATES + (NORMS if args.invsqrt == "newton" else ()), degree_exp=args.degree_exp,
+                  degree_softplus_q=args.degree_softplus_q,
+                  degree_silu_conv=args.degree_silu_conv, degree_silu_norm=args.degree_silu_norm,
+                  degree_invsqrt=args.degree_invsqrt, newton=args.newton,
+                  invsqrt_target=args.invsqrt_target, margin=args.margin,
+                  v_margin=args.v_margin, exp_margin=args.exp_margin)
+    if args.invsqrt == "newton":
+        P_inv_pre, P_inv_gated = ops.mods[("norm_pre", L)], ops.mods[("norm_gated", L)]
+    else:
+        P_inv_pre, P_inv_gated = (
+            ChebInvSqrt(*interval(calib.stats[site][L]["min"].min(), calib.stats[site][L]["max"].max(),
+                                  args.norm_log_margin),
+                        target_bits=args.norm_target_bits, newton_max=args.norm_newton_max,
+                        clamp=not args.no_norm_clamp, name=f"{site}:{L}")
+            for site in NORMS)
+    P_exp = ops.mods[("exp", L)]
+    exp_lo, exp_hi = ops.exp_iv[L]
+    T = {
+        # exp: per-head power-basis coefficients in t = z / s_h, evaluated by z*inv_scale
+        "p.exp.coeffs": P_exp.coeffs.float(), "p.exp.inv_scales": P_exp.inv_scales.float(),
+        "p.exp.lo": exp_lo.float(), "p.exp.hi": exp_hi.float(),
+        "p.exp.degree": np.float64(P_exp.degree), "p.exp.depth": np.float64(cheb_depth(args.degree_exp)),
+        "p.exp.n_degenerate": np.float64(P_exp.n_degenerate),
+    }
+    T.update(cheb_channel("p.softplus", ops.mods[("softplus", L)]))
+    T.update(cheb_channel("p.silu_conv", ops.mods[("silu_conv", L)]))
+    T.update(cheb_channel("p.silu_norm", ops.mods[("silu_norm", L)]))
+    T.update(inv_sqrt("p.norm_pre", P_inv_pre))
+    T.update(inv_sqrt("p.norm_gated", P_inv_gated))
+    return T
+
+
 @torch.no_grad()
 def main():
     ap = base_parser(__doc__.splitlines()[0])
     ap.add_argument("--exact-ref", default=None, help="block_exact.py's .pt for the same layer/input")
     ap.add_argument("--poly-ref", default=None, help="block_poly.py's .pt for the same layer/input/flags")
+    ap.add_argument("--no-polys", action="store_true",
+                    help="skip calibration and fitting: enough for block_exact.cpp, not block_poly.cpp")
     ap.add_argument("--out", default=None, help="default: single_block/results/export_layer<L>.bin")
     # ---- identical to block_poly.py's polynomial flags (keep in sync) ----
     ap.add_argument("--calib-cache", default=str(ROOT / "allpoly" / "results" / "calib.pt"))
@@ -138,29 +180,8 @@ def main():
     if getattr(mx, "D_has_hdim", False) or mx.in_proj.bias is not None:
         raise NotImplementedError("D_has_hdim / in_proj bias: not in mamba2-130m, not ported")
 
-    # ---- the same fit block_poly.py makes ----
-    calib = get_calibration(model, args)
-    ops = PolyOps(calib, GATES + (NORMS if args.invsqrt == "newton" else ()), degree_exp=args.degree_exp,
-                  degree_softplus_q=args.degree_softplus_q,
-                  degree_silu_conv=args.degree_silu_conv, degree_silu_norm=args.degree_silu_norm,
-                  degree_invsqrt=args.degree_invsqrt, newton=args.newton,
-                  invsqrt_target=args.invsqrt_target, margin=args.margin,
-                  v_margin=args.v_margin, exp_margin=args.exp_margin)
-    if args.invsqrt == "newton":
-        P_inv_pre, P_inv_gated = ops.mods[("norm_pre", L)], ops.mods[("norm_gated", L)]
-    else:
-        P_inv_pre, P_inv_gated = (
-            ChebInvSqrt(*interval(calib.stats[site][L]["min"].min(), calib.stats[site][L]["max"].max(),
-                                  args.norm_log_margin),
-                        target_bits=args.norm_target_bits, newton_max=args.norm_newton_max,
-                        clamp=not args.no_norm_clamp, name=f"{site}:{L}")
-            for site in NORMS)
-    P_exp = ops.mods[("exp", L)]
-    exp_lo, exp_hi = ops.exp_iv[L]
-
     hidden, residual = block_input(model, ids, L)
     x = (hidden if residual is None else residual + hidden).float()
-
     T = {
         "meta.layer": np.float64(L), "meta.seq_len": np.float64(ids.shape[1]),
         "meta.d_model": np.float64(mx.d_model), "meta.d_ssm": np.float64(getattr(mx, "d_ssm", mx.d_inner)),
@@ -178,17 +199,9 @@ def main():
         "w.dt_bias": mx.dt_bias.float(), "w.A_log": mx.A_log.float(), "w.D": mx.D.float(),
         "w.norm_gated": mx.norm.weight.float(),
         "w.out_proj": mx.out_proj.weight.float(),                # (d_model, d_inner)
-        # exp: per-head power-basis coefficients in t = z / s_h, evaluated by z*inv_scale
-        "p.exp.coeffs": P_exp.coeffs.float(), "p.exp.inv_scales": P_exp.inv_scales.float(),
-        "p.exp.lo": exp_lo.float(), "p.exp.hi": exp_hi.float(),
-        "p.exp.degree": np.float64(P_exp.degree), "p.exp.depth": np.float64(cheb_depth(args.degree_exp)),
-        "p.exp.n_degenerate": np.float64(P_exp.n_degenerate),
     }
-    T.update(cheb_channel("p.softplus", ops.mods[("softplus", L)]))
-    T.update(cheb_channel("p.silu_conv", ops.mods[("silu_conv", L)]))
-    T.update(cheb_channel("p.silu_norm", ops.mods[("silu_norm", L)]))
-    T.update(inv_sqrt("p.norm_pre", P_inv_pre))
-    T.update(inv_sqrt("p.norm_gated", P_inv_gated))
+    if not args.no_polys:
+        T.update(fitted_polys(model, args, L))
 
     for flag, prefix in ((args.exact_ref, "exact."), (args.poly_ref, "pyref.")):
         if not flag:
@@ -204,7 +217,8 @@ def main():
     path.parent.mkdir(parents=True, exist_ok=True)
     write_bin(path, T)
     print(f"[export] {len(T)} tensors, {path.stat().st_size / 1e6:.1f} MB -> {path}")
-    print(f"         run: ./single_block/block_poly {path}")
+    print(f"         run: ./single_block/block_exact {path}"
+          + ("" if args.no_polys else f"\n              ./single_block/block_poly {path}"))
 
 
 if __name__ == "__main__":

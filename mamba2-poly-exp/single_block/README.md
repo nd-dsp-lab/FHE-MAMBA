@@ -10,7 +10,9 @@ out operator by operator, printing the result after every non-polynomial operato
 | `norm_best.py` | the RMSNorm 1/√v replacement: a Chebyshev series chosen by the degree search from branch `mamba2-norm-best-degree` (`fhe/ckks_invsqrt/design.py`), inputs outside [a, b] clamped |
 | `common.py` | loading, the block's input, the literal per-timestep scan, print helpers |
 | `export_block.py` | writes one binary file with everything the C++ port needs: the layer's weights, the block's input, the fitted polynomials, and (optionally) both Python scripts' intermediates |
+| `block_exact.cpp` | C++17 port of `block_exact.py`. Same steps and printed lines, plus a "port check" against `block_exact.py` at every step |
 | `block_poly.cpp` | C++17 port of `block_poly.py`, no dependencies. Same steps, same printed lines, plus a "port check" against `block_poly.py` at every step |
+| `block_common.h` | what both C++ programs share: the export file format, the print helpers, linear layers, the conv1d and the scan |
 
 Run from `mamba2-poly-exp/` (needs Hugging Face access for the weights, tokenizer and wikitext-2):
 
@@ -47,28 +49,34 @@ the norms.
 Not replaced, on purpose: `A = -exp(A_log)` (an exp of a weight, plaintext under FHE) and
 the layers before `--layer` (exact in both scripts, so both feed the block the same input).
 
-## C++ port
+## C++ ports
 
-The C++ program runs the polynomial block; Python does what C++ cannot here
-(download the checkpoint, tokenize, calibrate, fit). Fitting is offline, as it is for
-an FHE circuit, whose coefficients are plaintext constants chosen in advance.
+The C++ programs run the block; Python does what C++ cannot here (download the
+checkpoint, tokenize, calibrate, fit). Fitting is offline, as it is for an FHE circuit,
+whose coefficients are plaintext constants chosen in advance.
 
 ```bash
 python single_block/block_exact.py --layer 0
 python single_block/block_poly.py  --layer 0 --exact-ref single_block/results/exact_layer0.pt
 python single_block/export_block.py --layer 0 --exact-ref single_block/results/exact_layer0.pt \
     --poly-ref single_block/results/poly_layer0.pt
-g++ -O2 -std=c++17 -ffp-contract=off -o single_block/block_poly single_block/block_poly.cpp
-./single_block/block_poly single_block/results/export_layer0.bin
+g++ -O2 -std=c++17 -ffp-contract=off -o single_block/block_exact single_block/block_exact.cpp
+g++ -O2 -std=c++17 -ffp-contract=off -o single_block/block_poly  single_block/block_poly.cpp
+./single_block/block_exact single_block/results/export_layer0.bin
+./single_block/block_poly  single_block/results/export_layer0.bin
 ```
+
+For `block_exact.cpp` alone, `export_block.py --no-polys` skips calibration and fitting
+(`--poly-ref` is then not needed either).
 
 Give `export_block.py` the same polynomial flags as the `block_poly.py` run (`--degree-*`,
 `--margin`, `--invsqrt`, ...), or the port check compares two different fits.
 
-Every step prints `vs block_poly.py (port check)`; the last line gives the largest.
-Expect ~1e-6 relative or below: the C++ sums in double where PyTorch's float32 BLAS
-does not. Checked on a randomly initialised model with mamba2-130m's layer sizes, at
-layer 0 and 1 and with `--invsqrt newton`: largest port-check difference 6.7e-7.
+Every step prints a `(port check)` line against the Python script's own saved value;
+the last line gives the largest. Expect ~1e-6 relative or below: the C++ sums in double
+where PyTorch's float32 BLAS does not. Checked on a randomly initialised model with
+mamba2-130m's layer sizes, at layers 0 and 1 (and `--invsqrt newton` for the poly
+block): largest port-check difference 6.6e-7 (exact) and 6.7e-7 (poly).
 `-ffp-contract=off` matters: without it the compiler may fuse `a*b+c`, which PyTorch
-does not. The C++ saves its intermediates to `results/cpp_poly_layer<L>.bin`
+does not. The programs save their intermediates to `results/cpp_{exact,poly}_layer<L>.bin`
 (`export_block.read_bin` reads them).
