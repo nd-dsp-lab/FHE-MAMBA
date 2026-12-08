@@ -7,6 +7,7 @@ out operator by operator, printing the result after every non-polynomial operato
 |---|---|
 | `block_exact.py` | every operator exact; the benchmark. Saves all intermediates to `results/exact_layer<L>.pt` |
 | `block_poly.py` | a copy with exp, softplus, both SiLUs and both 1/√v replaced by the repo's best polynomials (`allpoly/`). After each one it prints its own error (vs the exact operator on the **same** input) and, with `--exact-ref`, the error accumulated so far (vs `block_exact.py`) |
+| `norm_best.py` | the RMSNorm 1/√v replacement: a Chebyshev series chosen by the degree search from branch `mamba2-norm-best-degree` (`fhe/ckks_invsqrt/design.py`), inputs outside [a, b] clamped |
 | `common.py` | loading, the block's input, the literal per-timestep scan, print helpers |
 
 Run from `mamba2-poly-exp/` (needs Hugging Face access for the weights, tokenizer and wikitext-2):
@@ -23,8 +24,23 @@ on 64 × 2048 wikitext-2 train tokens, printing progress per block, and caches t
 in `results/calib_upto_layer<L>_64x2048.pt`, so it runs once per layer.
 `--calib-blocks 16` is ~4× faster but gives narrower ranges (watch "outside the fitted interval").
 Default degrees follow Phase A/B: exp 4, softplus Q 13, SiLU 7 (conv) and 13 (gated norm).
-The 1/√ starting guess (degree 27 + Newton) is `allpoly`'s default: no RMSNorm degree has been
-evaluated yet.
+
+RMSNorm's 1/√v follows `ckks_t12_m05_g` on branch `mamba2-norm-best-degree`, the one RMSNorm
+result measured on the **original** weights: per norm, a Chebyshev series on
+[min v, max v] widened 5% in log scale, the lowest-depth degree reaching 12-bit worst-case
+relative error (no Newton step ever won), inputs outside clamped. All 49 norms replaced
+this way cost +0.0001 to +0.0005 ppl. The degree is chosen per norm from the calibrated
+range: layer 0 gives degree 27 for `norm_pre` and **2031** for `norm_gated`
+(its v spans 1e5). The clamp needs comparisons and has no CKKS version yet; the script
+counts how many inputs it catches. `--invsqrt newton` restores allpoly's untested
+guess + Newton.
+
+`norm_best/README.md`'s "hybrid" (constant pre-norms, b = 30 × max) is not used: it needs
+that branch's fine-tuned weights, which are not in git.
+
+Two depth tables disagree by one level per tier: `allpoly.ops.cheb_depth` (degree 13 → 5,
+used for every number in Phase A) and `design.py`'s (13 → 4). The script prints both for
+the norms.
 
 Not replaced, on purpose: `A = -exp(A_log)` (an exp of a weight, plaintext under FHE) and
 the layers before `--layer` (exact in both scripts, so both feed the block the same input).

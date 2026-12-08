@@ -20,7 +20,11 @@ PolyOps), fitted to ranges measured by the EXACT model on wikitext-2 train:
     softplus       Delta = Q(x)^2, Q Chebyshev fit to sqrt(softplus)  per head, never negative
     SiLU (conv)    Chebyshev interpolation, per channel (1792)
     SiLU (norm)    Chebyshev interpolation, per channel (1536)
-    1/sqrt(v)      Chebyshev starting guess + Newton steps, per layer  (norm_pre, norm_gated)
+    1/sqrt(v)      Chebyshev series on [min v, max v] widened 5% (log), lowest depth
+                   reaching 12-bit relative error, inputs outside clamped  (norm_pre,
+                   norm_gated; single_block/norm_best.py, from branch
+                   mamba2-norm-best-degree). --invsqrt newton switches to allpoly's
+                   degree-27 guess + Newton instead.
 
 `A = -exp(A_log)` stays exact: it is an exp of a WEIGHT, which the server holds
 in plaintext and can compute exactly. The layers before --layer also stay exact,
@@ -47,8 +51,10 @@ from common import (ROOT, RESULTS, banner, base_parser, block_input, check_mixer
 
 from allpoly.forward import PolyOps, load_calibration, save_calibration
 from allpoly.ops import cheb_depth
+from norm_best import ChebInvSqrt, interval
 
-REPLACED = ("exp", "softplus", "silu_conv", "silu_norm", "norm_pre", "norm_gated")
+GATES = ("exp", "softplus", "silu_conv", "silu_norm")
+NORMS = ("norm_pre", "norm_gated")
 
 
 @torch.no_grad()
@@ -113,7 +119,7 @@ def main():
     ap.add_argument("--calib-blocks", type=int, default=64)
     ap.add_argument("--calib-len", type=int, default=2048)
     # degrees: defaults are the Phase A / Phase B picks (exp 4, softplus Q13, SiLU conv 7,
-    # SiLU norm 13). The 1/sqrt guess degree is allpoly's default: not yet evaluated
+    # SiLU norm 13). 1/sqrt: the CKKS Chebyshev recipe (ckks_t12_m05_g) by default
     ap.add_argument("--degree-exp", type=int, default=4)
     ap.add_argument("--degree-softplus-q", type=int, default=13,
                     help="degree of Q in Delta = Q(x)^2. Phase A/B: Q13 (6 levels), indistinguishable from exact")
@@ -121,12 +127,23 @@ def main():
                     help="Phase A: d7 is the only stable degree at the conv site (5 levels)")
     ap.add_argument("--degree-silu-norm", type=int, default=13,
                     help="Phase A: d13 is best at the gated-norm site (5 levels)")
-    ap.add_argument("--degree-invsqrt", type=int, default=27, help="Chebyshev starting guess for 1/sqrt")
+    ap.add_argument("--invsqrt", choices=("cheb", "newton"), default="cheb",
+                    help="cheb: norm_best.py, the evaluated recipe (default). "
+                         "newton: allpoly's degree-27 guess + Newton (never evaluated)")
+    ap.add_argument("--norm-target-bits", type=float, default=12.0,
+                    help="[cheb] worst-case relative precision the degree must reach")
+    ap.add_argument("--norm-log-margin", type=float, default=0.05,
+                    help="[cheb] widening of [min v, max v], in log scale")
+    ap.add_argument("--norm-newton-max", type=int, default=3,
+                    help="[cheb] Newton steps the degree search may add (it never chose any)")
+    ap.add_argument("--no-norm-clamp", action="store_true",
+                    help="[cheb] do not clamp v to [a, b]: shows what the polynomial alone does")
+    ap.add_argument("--degree-invsqrt", type=int, default=27, help="[newton] Chebyshev starting guess")
     ap.add_argument("--newton", type=int, default=None,
-                    help="Newton steps for 1/sqrt (default: fewest that reach --invsqrt-target)")
+                    help="[newton] Newton steps (default: fewest that reach --invsqrt-target)")
     ap.add_argument("--invsqrt-target", type=float, default=2.0 ** -12)
     ap.add_argument("--margin", type=float, default=0.05, help="SiLU/softplus interval widening")
-    ap.add_argument("--v-margin", type=float, default=2.0, help="multiplicative widening of v's range")
+    ap.add_argument("--v-margin", type=float, default=2.0, help="[newton] multiplicative widening of v's range")
     ap.add_argument("--exp-margin", type=float, default=0.25)
     ap.add_argument("--save", default=None, help="default: single_block/results/poly_layer<L>.pt")
     args = ap.parse_args()
@@ -148,7 +165,7 @@ def main():
 
     # -- fit the polynomials -----------------------------------------------------
     calib = get_calibration(model, args)
-    ops = PolyOps(calib, REPLACED, degree_exp=args.degree_exp,
+    ops = PolyOps(calib, GATES + (NORMS if args.invsqrt == "newton" else ()), degree_exp=args.degree_exp,
                   degree_softplus_q=args.degree_softplus_q,
                   degree_silu_conv=args.degree_silu_conv, degree_silu_norm=args.degree_silu_norm,
                   degree_invsqrt=args.degree_invsqrt, newton=args.newton,
@@ -158,8 +175,17 @@ def main():
     P_softplus = ops.mods[("softplus", L)]
     P_silu_conv = ops.mods[("silu_conv", L)]
     P_silu_norm = ops.mods[("silu_norm", L)]
-    P_inv_pre = ops.mods[("norm_pre", L)]
-    P_inv_gated = ops.mods[("norm_gated", L)]
+    if args.invsqrt == "newton":
+        P_inv_pre, P_inv_gated = ops.mods[("norm_pre", L)], ops.mods[("norm_gated", L)]
+    else:
+        P_inv_pre, P_inv_gated = (
+            ChebInvSqrt(*interval(calib.stats[site][L]["min"].min(), calib.stats[site][L]["max"].max(),
+                                  args.norm_log_margin),
+                        target_bits=args.norm_target_bits, newton_max=args.norm_newton_max,
+                        clamp=not args.no_norm_clamp, name=f"{site}:{L}").to(args.device)
+            for site in NORMS)
+    inv_label = ("Chebyshev guess + Newton" if args.invsqrt == "newton" else
+                 "Chebyshev series" + ("" if args.no_norm_clamp else ", clamped to [a, b]"))
     exp_lo, exp_hi = ops.exp_iv[L]
 
     banner(f"POLYNOMIALS FITTED FOR BLOCK {L}  (levels from OpenFHE's degree->depth table)")
@@ -172,17 +198,27 @@ def main():
     print(f"  silu_norm  degree {args.degree_silu_norm} per channel                "
           f"{P_silu_norm.depth} levels")
     for nm, m in (("norm_pre", P_inv_pre), ("norm_gated", P_inv_gated)):
-        print(f"  {nm:<10} 1/sqrt on v in [{m.lo:.3e}, {m.hi:.3e}] (ratio {m.hi / m.lo:.1e}): "
-              f"guess degree {m.degree} + {m.newton} Newton  {m.depth} levels  "
-              f"(guess rel err {m.init_rel_err_max:.2e}"
-              + (f", after Newton {m.final_rel_err_on_grid:.2e} on a dense grid)" if args.newton is None else ")"))
+        if args.invsqrt == "newton":
+            print(f"  {nm:<10} 1/sqrt on v in [{m.lo:.3e}, {m.hi:.3e}] (ratio {m.hi / m.lo:.1e}): "
+                  f"guess degree {m.degree} + {m.newton} Newton  {m.depth} levels  "
+                  f"(guess rel err {m.init_rel_err_max:.2e}"
+                  + (f", after Newton {m.final_rel_err_on_grid:.2e} on a dense grid)" if args.newton is None else ")"))
+        else:
+            print(f"  {nm:<10} 1/sqrt on v in [{m.a:.3e}, {m.b:.3e}] (ratio {m.b / m.a:.1e}): "
+                  f"degree {m.degree} + {m.newton} Newton, {m.worst_bits:.1f} bits worst case  "
+                  f"{m.depth_allpoly} levels (norm_best's table: {m.depth_ps}); "
+                  f"+2 for v = mean(x^2) and x*r")
 
     def against_ref(key, t):
         if ref is not None and key in ref:
             compare("vs block_exact.py (accumulated)", t, ref[key].to(t.device))
 
     def outside(m):
-        print(f"      inputs outside the fitted interval: {m.frac_out:.3e}")
+        if isinstance(m, ChebInvSqrt):
+            print(f"      inputs outside [a, b]: below {m.frac_below:.3e}, above {m.frac_above:.3e}"
+                  + ("" if m.clamp else "  (NOT clamped: extrapolated)"))
+        else:
+            print(f"      inputs outside the fitted interval: {m.frac_out:.3e}")
 
     hidden, residual = block_input(model, ids, L)
     S = {"ids": ids.cpu(), "layer": L}
@@ -195,11 +231,11 @@ def main():
     against_ref("block_in", x)
     S["block_in"] = x
 
-    # -- RMSNorm (norm_pre): 1/sqrt by Chebyshev guess + Newton ------------------
+    # -- RMSNorm (norm_pre): polynomial 1/sqrt -----------------------------------
     v = x.square().mean(-1, keepdim=True) + blk.norm.eps
     report("RMSNorm norm_pre | v = mean(x^2)+eps (input to 1/sqrt)", v, n)
     inv = P_inv_pre(v)
-    report("RMSNorm norm_pre | POLY 1/sqrt(v)  (Chebyshev guess + Newton)", inv, n)
+    report(f"RMSNorm norm_pre | POLY 1/sqrt(v)  ({inv_label})", inv, n)
     compare("vs exact 1/sqrt on same input", inv, torch.rsqrt(v))
     against_ref("norm_pre.inv_rms", inv)
     outside(P_inv_pre)
@@ -279,7 +315,7 @@ def main():
     report("RMSNorm norm_gated | v = mean((y*silu(z))^2)+eps (input to 1/sqrt)", v2, n)
     against_ref("norm_gated.v", v2)
     inv2 = P_inv_gated(v2)
-    report("RMSNorm norm_gated | POLY 1/sqrt(v)  (Chebyshev guess + Newton)", inv2, n)
+    report(f"RMSNorm norm_gated | POLY 1/sqrt(v)  ({inv_label})", inv2, n)
     compare("vs exact 1/sqrt on same input", inv2, torch.rsqrt(v2))
     against_ref("norm_gated.inv_rms", inv2)
     outside(P_inv_gated)
