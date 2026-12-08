@@ -22,8 +22,9 @@ checkout where Phase A was run). Otherwise the script measures only layers 0..`-
 on 64 × 2048 wikitext-2 train tokens, printing progress per block, and caches the result
 in `results/calib_upto_layer<L>_64x2048.pt`, so it runs once per layer.
 `--calib-blocks 16` is ~4× faster but gives narrower ranges (watch "outside the fitted interval").
-The default degrees are `allpoly`'s (exp 4, softplus Q 13, SiLU 27/27, 1/√ guess 27 + Newton);
-set `--degree-*` to what Phase A/B chose.
+Default degrees follow Phase A/B: exp 4, softplus Q 13, SiLU 7 (conv) and 13 (gated norm).
+The 1/√ starting guess (degree 27 + Newton) is `allpoly`'s default: no RMSNorm degree has been
+evaluated yet.
 
 Not replaced, on purpose: `A = -exp(A_log)` (an exp of a weight, plaintext under FHE) and
 the layers before `--layer` (exact in both scripts, so both feed the block the same input).

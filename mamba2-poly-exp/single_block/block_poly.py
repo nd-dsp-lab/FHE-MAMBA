@@ -112,12 +112,15 @@ def main():
     ap.add_argument("--calib-cache", default=str(ROOT / "allpoly" / "results" / "calib.pt"))
     ap.add_argument("--calib-blocks", type=int, default=64)
     ap.add_argument("--calib-len", type=int, default=2048)
-    # degrees: defaults are allpoly's (Phase A's starting point); set them to the
-    # degrees Phase A / Phase B actually picked
+    # degrees: defaults are the Phase A / Phase B picks (exp 4, softplus Q13, SiLU conv 7,
+    # SiLU norm 13). The 1/sqrt guess degree is allpoly's default: not yet evaluated
     ap.add_argument("--degree-exp", type=int, default=4)
-    ap.add_argument("--degree-softplus-q", type=int, default=13, help="degree of Q in Delta = Q(x)^2")
-    ap.add_argument("--degree-silu-conv", type=int, default=27)
-    ap.add_argument("--degree-silu-norm", type=int, default=27)
+    ap.add_argument("--degree-softplus-q", type=int, default=13,
+                    help="degree of Q in Delta = Q(x)^2. Phase A/B: Q13 (6 levels), indistinguishable from exact")
+    ap.add_argument("--degree-silu-conv", type=int, default=7,
+                    help="Phase A: d7 is the only stable degree at the conv site (5 levels)")
+    ap.add_argument("--degree-silu-norm", type=int, default=13,
+                    help="Phase A: d13 is best at the gated-norm site (5 levels)")
     ap.add_argument("--degree-invsqrt", type=int, default=27, help="Chebyshev starting guess for 1/sqrt")
     ap.add_argument("--newton", type=int, default=None,
                     help="Newton steps for 1/sqrt (default: fewest that reach --invsqrt-target)")
