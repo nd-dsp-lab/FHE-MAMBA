@@ -19,14 +19,17 @@
 // it is the client and the server in one process) DECRYPTS each intermediate. Those
 // decryptions are for the report only; nothing the circuit computes depends on them.
 //
-// Refresh. The circuit is deeper than one CKKS modulus chain at 128-bit security, so
-// it is cut in three segments. Between segments the ciphertexts are refreshed, either by
-//   --refresh bootstrap   OpenFHE CKKS bootstrapping (non-interactive; default), or
-//   --refresh reencrypt   decrypt + encrypt by the key holder (client-aided; a testing
-//                         aid and the standard interactive alternative, NOT bootstrapping).
-// Bootstrapping needs |values| <= 1: the tensors are refreshed scaled by fixed bounds
-// computed from the polynomials' fitted intervals (plaintext constants, chosen offline),
-// and the scales are folded into later plaintext constants, so they cost no levels.
+// Refresh. The block needs ~44 levels with the real layer-0 polynomials. Modes:
+//   --refresh none        (default) leveled: one modulus chain for the whole block
+//                         (depth ~45, ring 2^17 at 128-bit). No refresh, no bootstrapping error.
+//   --refresh bootstrap   OpenFHE CKKS bootstrapping between three segments. Bootstrapping
+//                         needs |values| <= 1, so tensors are scaled by fixed bounds from the
+//                         polynomials' fitted intervals (folded into later constants). Its
+//                         absolute error (3.4e-3 measured at ring 2^17) exceeds the gated
+//                         norm's smallest sums of squares on the real weights (interval ratio
+//                         1.5e5), which then breaks the degree-2031 series: see the README.
+//   --refresh reencrypt   decrypt + encrypt by the key holder (client-aided; a testing aid
+//                         and the standard interactive alternative, NOT bootstrapping).
 //
 // What is NOT the same as block_poly:
 //  * The RMSNorm clamp (inputs clamped to [a, b]) needs comparisons; there is none here.
@@ -46,7 +49,7 @@
 //
 // Build (OpenFHE >= 1.2 installed; CMake finds it):
 //   cmake -S single_block -B single_block/build -DCMAKE_BUILD_TYPE=Release && cmake --build single_block/build -j
-// Run (on the cluster; 128-bit, bootstrapping, ring 2^17 -- large memory):
+// Run (on the cluster; 128-bit, leveled, ring 2^17 -- large memory):
 //   ./single_block/build/block_ckks single_block/results/export_layer0.bin
 // Quick functional test (INSECURE small ring, client-aided refresh, 8 tokens):
 //   ./single_block/build/block_ckks single_block/results/export_layer0.bin --tokens 8
@@ -161,6 +164,7 @@ struct Ctx {
     KeyPair<DCRTPoly> kp;
     Geo g;
     bool bootstrap = true;
+    bool leveled = false;            // --refresh none: one chain, no refresh at all
     int depth = 0, after = 0;        // chain depth; levels a refreshed ciphertext must have left
     int n_refresh = 0, n_skipped = 0;
     double t_refresh = 0;
@@ -208,7 +212,7 @@ struct Ctx {
     // The error it adds is measured by decrypting before and after (report only).
     double refresh_err = 0;
     Ct refresh(const Ct& a) {
-        if (bootstrap && depth - level(a) >= after) {    // enough levels left: nothing to do
+        if (leveled || (bootstrap && depth - level(a) >= after)) {   // nothing to do
             ++n_skipped;
             return a;
         }
@@ -361,15 +365,16 @@ static Tensor head(const Tensor& r, int64_t L) {
 // main: the block, step for step as block_poly.cpp
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);            // keep the log in step with errors on stderr
     if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: %s export_layer<L>.bin [--tokens 64] [--refresh bootstrap|reencrypt]\n"
+                     "usage: %s export_layer<L>.bin [--tokens 64] [--refresh none|bootstrap|reencrypt]\n"
                      "       [--ring 131072|65536] [--security 128|192|256|none] [--scale-bits 59|50] [--first-mod 60]\n"
                      "       [--level-budget 3,3] [--dnum 0] [--extra-levels 1] [--params-only] [--n-show 4] [--save out.bin]\n",
                      argv[0]);
         return 2;
     }
-    string path = argv[1], save_path, refresh = "bootstrap", security = "128";
+    string path = argv[1], save_path, refresh = "none", security = "128";
     bool params_only = false;
     int n = 4, scale_bits = 0, first_mod = 0, dnum = 0, extra = 1;
     int64_t L = 0, ring = 0;
@@ -397,13 +402,14 @@ int main(int argc, char** argv) {
             level_budget = {(uint32_t)std::stoul(s.substr(0, c)), (uint32_t)std::stoul(s.substr(c + 1))};
         } else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (refresh != "bootstrap" && refresh != "reencrypt") throw std::runtime_error("--refresh bootstrap|reencrypt");
+    if (refresh != "none" && refresh != "bootstrap" && refresh != "reencrypt")
+        throw std::runtime_error("--refresh none|bootstrap|reencrypt");
     // Defaults by refresh mode. OpenFHE's CKKS bootstrapping (64-bit build) is only as precise
     // as the scaling modulus allows: measured max abs error ~4e-5 at 2^59, 8e-4 at 2^55,
     // 2e-2 at 2^50 (values in [0, 0.2]). With 2^59 and ~34 levels, 128-bit security needs
     // ring 2^17. Bootstrapping also needs first-mod - scale <= 9 bits.
     const bool boot_mode = refresh == "bootstrap";
-    if (ring == 0) ring = boot_mode ? (1 << 17) : (1 << 16);
+    if (ring == 0) ring = refresh == "reencrypt" ? (1 << 16) : (1 << 17);
     if (scale_bits == 0) scale_bits = boot_mode ? 59 : 50;
     if (first_mod == 0) first_mod = 60;
 
@@ -472,15 +478,37 @@ int main(int argc, char** argv) {
     const int u2_lvl = lgL + 5;                         // u2 = y * silu(z), counted from a refresh
     const int seg2 = u2_lvl + 2;                        // + x^2, scale for the refresh
     const int seg3 = std::max(u2_lvl, inv_depth(Igat)) + 2;   // o = u2 * r, out_proj
-    const bool boot = refresh == "bootstrap";
+    const bool boot = refresh == "bootstrap", leveled = refresh == "none";
     const int after = std::max(seg2, seg3) + extra;
     const SecretKeyDist skd = UNIFORM_TERNARY;
-    int depth = boot ? after + (int)FHECKKSRNS::GetBootstrapDepth(level_budget, skd) : std::max(seg1, after) + extra;
+    // leveled: the whole block on one chain. The scan's inputs are at most seg1 deep, then
+    // u2 (+lgL+5), its square (+1; no scaling multiply), 1/sqrt, o = u2*r, out_proj.
+    const int total = seg1 + u2_lvl + 1 + inv_depth(Igat) + 2;
+    int depth = leveled ? total + extra
+                : boot  ? after + (int)FHECKKSRNS::GetBootstrapDepth(level_budget, skd)
+                        : std::max(seg1, after) + extra;
     if (boot && depth < seg1 + extra) depth = seg1 + extra;   // the fresh segment must fit too
 
     banner("CKKS PLAN");
-    std::printf("  refresh: %s; levels used per segment: fresh->R1 %d, R1->R2 %d, after R2 %d\n",
-                boot ? "CKKS bootstrapping" : "decrypt+re-encrypt (client-aided, NOT bootstrapping)", seg1, seg2, seg3);
+    if (leveled)
+        std::printf("  refresh: none (leveled: one modulus chain for the whole block)\n"
+                    "  levels: %d to the exp/SiLU outputs + %d scan and gated sum of squares + %d gated 1/sqrt"
+                    " + 2 (x*r, out_proj) = %d, + %d spare\n", seg1, u2_lvl + 1, inv_depth(Igat), total, extra);
+    else
+        std::printf("  refresh: %s; levels used per segment: fresh->R1 %d, R1->R2 %d, after R2 %d\n",
+                    boot ? "CKKS bootstrapping" : "decrypt+re-encrypt (client-aided, NOT bootstrapping)", seg1, seg2,
+                    seg3);
+    if (boot) {
+        // Bootstrapping's error is absolute (in units of the bound), but 1/sqrt needs the
+        // smallest v accurately: the gated norm's sum of squares spans b/a of its interval.
+        const double rel_min = (Igat.a - eps_gated) / ((Igat.b - eps_gated) * 1.25);
+        std::printf("  bootstrapped sum of squares of the gated norm: smallest value %.1e of the bound\n", rel_min);
+        if (rel_min < 1e-2)
+            std::printf("  ** WARNING: bootstrapping adds ~4e-5 (ring 2^13) to ~3e-3 (ring 2^17) absolute error, more\n"
+                        "  ** than the smallest values: v can go below the interval, the degree-%d series then\n"
+                        "  ** explodes and decryption fails. Use --refresh none (leveled) for this layer.\n",
+                        Igat.degree);
+    }
     if (boot)
         std::printf("  levels after bootstrap %d + bootstrapping %u (level budget %u,%u) = depth %d\n", after,
                     FHECKKSRNS::GetBootstrapDepth(level_budget, skd), level_budget[0], level_budget[1], depth);
@@ -513,6 +541,7 @@ int main(int argc, char** argv) {
     X.cc->Enable(ADVANCEDSHE);
     if (boot) X.cc->Enable(FHE);
     X.bootstrap = boot;
+    X.leveled = leveled;
     X.depth = depth;
     X.after = boot ? after : 0;
     const int64_t Sl = X.cc->GetRingDimension() / 2, T = 2 * L;
@@ -895,7 +924,8 @@ int main(int argc, char** argv) {
 
     // -- REFRESH 1 ------------------------------------------------------------------------------------
     t0 = std::chrono::steady_clock::now();
-    banner(string("REFRESH 1 (") + (boot ? "bootstrapping" : "decrypt+re-encrypt") + "): x, B, C, Delta, a, silu(z)");
+    const string rname = leveled ? "none: leveled" : boot ? "bootstrapping" : "decrypt+re-encrypt";
+    banner("REFRESH 1 (" + rname + "): x, B, C, Delta, a, silu(z)");
     headroom("silu_conv out / bx", decode_xbc(sx, sB, sC, [](int64_t, double q) { return q; }), 1.0);
     headroom("Delta / bdelta", decode(X, dlt_e, H, nat_dt), 1.0);
     headroom("a / ba", decode(X, ae, H, nat_dt), 1.0);
@@ -1021,11 +1051,14 @@ int main(int argc, char** argv) {
     lvl("u2 and sum of squares", s2, t0);
     // -- REFRESH 2: the sum of squares (one ciphertext), scaled into [-1, 1] -----------------------------
     t0 = std::chrono::steady_clock::now();
-    const double bs2 = (Igat.b - eps_gated) * d_ssm * 1.25;
-    banner(string("REFRESH 2 (") + (boot ? "bootstrapping" : "decrypt+re-encrypt") + "): sum of squares of the gated norm");
-    headroom("s2 / bound", map_act(v2, [&](int64_t, float q) { return (float)((q - eps_gated) * d_ssm); }), bs2);
+    const double bs2 = leveled ? 1.0 : (Igat.b - eps_gated) * d_ssm * 1.25;   // leveled: no scaling
+    banner("REFRESH 2 (" + rname + "): sum of squares of the gated norm");
+    if (!leveled) {
+        headroom("s2 / bound", map_act(v2, [&](int64_t, float q) { return (float)((q - eps_gated) * d_ssm); }), bs2);
+        s2 = X.cc->EvalMult(s2, 1.0 / bs2);
+    }
     X.refresh_err = 0;
-    lvl("refreshed", s2 = X.refresh(X.cc->EvalMult(s2, 1.0 / bs2)), t0);
+    lvl("refreshed", s2 = X.refresh(s2), t0);
     std::printf("      [refresh] max |error| added (in [-1, 1] units): %.3e\n", X.refresh_err);
     t0 = std::chrono::steady_clock::now();
     Ct inv2 = rmsnorm_inv(s2, Igat, (double)d_ssm, eps_gated, 1.0 / bs2);
@@ -1066,7 +1099,7 @@ int main(int argc, char** argv) {
         std::printf("  largest rel L2 vs block_poly.py (CKKS error, no clamp): %.3e (at %s)\n", worst_py,
                     worst_py_key.c_str());
     std::printf("  %d refreshes (%s), %.1f s of them, %d skipped (enough levels left); block %.1f s in total\n",
-                X.n_refresh, boot ? "bootstrapping" : "decrypt+re-encrypt", X.t_refresh, X.n_skipped, secs(t_all));
+                X.n_refresh, rname.c_str(), X.t_refresh, X.n_skipped, secs(t_all));
     if (save_path.empty()) {
         const string dir = path.substr(0, path.find_last_of('/') + 1);
         save_path = dir + "ckks_layer" + std::to_string(Lyr) + ".bin";

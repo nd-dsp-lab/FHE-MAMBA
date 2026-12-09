@@ -96,7 +96,7 @@ cmake -S single_block -B single_block/build -DCMAKE_BUILD_TYPE=Release   # -DOpe
 cmake --build single_block/build -j
 # check the parameters first (fast, no keys): depth, log2 Q, 128-bit check
 ./single_block/build/block_ckks single_block/results/export_layer0.bin --params-only
-# encrypted block, 128-bit, CKKS bootstrapping (ring 2^17: needs a large-memory node)
+# encrypted block, 128-bit, leveled: no refresh, one modulus chain (ring 2^17, depth ~45)
 ./single_block/build/block_ckks single_block/results/export_layer0.bin
 # encrypted block, 128-bit, client-aided refresh (ring 2^16)
 ./single_block/build/block_ckks single_block/results/export_layer0.bin --refresh reencrypt
@@ -107,9 +107,9 @@ cmake --build single_block/build -j
 | flag | default |
 |---|---|
 | `--tokens L` | 64 (a power of two ≤ the export's `--seq-len`) |
-| `--refresh bootstrap\|reencrypt` | bootstrap |
-| `--ring` | 2^17 with bootstrap, 2^16 with reencrypt |
-| `--scale-bits` | 59 with bootstrap, 50 with reencrypt |
+| `--refresh none\|bootstrap\|reencrypt` | none (leveled; see "Refresh" below) |
+| `--ring` | 2^17 with none and bootstrap, 2^16 with reencrypt |
+| `--scale-bits` | 59 with bootstrap, 50 otherwise |
 | `--first-mod` | 60 (bootstrapping needs ≤ scale + 9) |
 | `--security 128\|192\|256\|none` | 128 (`none` = insecure, small rings, testing only) |
 | `--level-budget a,b` | 3,3 (bootstrapping) |
@@ -146,34 +146,50 @@ tokens in the first L slots, and zeros in the padding. Inside d_ssm the channels
 reordered as p·Hp + h, with heads padded 24 → 32, so one group of heads repeats across a
 ciphertext; in_proj and out_proj are permuted to match.
 
-Refresh: the block needs more levels than one modulus chain gives at 128-bit security,
-so it is cut into three segments:
-1. Fresh input → the SiLU, softplus and exp outputs.
-2. The scan → the gated norm's sum of squares.
-3. The gated norm's 1/√v → out_proj.
+Refresh. Counted operation by operation, the whole block needs ~44 levels with the real
+layer-0 polynomials. The breakdown below matches the levels a 128-bit run printed:
 
-`--params-only` prints each segment's depth. Between segments the ciphertexts are
-refreshed in one of two ways:
-- `bootstrap`: CKKS bootstrapping. Its inputs must lie in [-1, 1], so each tensor is
-  scaled by a fixed bound taken from its polynomial's fitted range. The scales are folded
-  into later plaintext constants, and `[refresh] max|value| / bound` checks them.
-  - OpenFHE skips the bootstrap, returning the input unchanged, when the ciphertext still
-    has more levels than a bootstrap would give.
-  - Precision follows the scaling modulus. Measured max abs error for values in
-    [0.03, 0.2] (ring 2^13, level budget 2,2):
+| stage | levels |
+|---|---|
+| to the exp output (norm_pre 1/√v degree 27 is 6 of them) | 18 |
+| scan and the gated norm's sum of squares (with 64 tokens) | 12 |
+| the gated 1/√v, degree 2031 | 12 |
+| x·r and out_proj | 2 |
 
-    | scale | max abs error |
-    |---|---|
-    | 2^59 | 4e-5 |
-    | 2^55 | 8e-4 |
-    | 2^52 | 5e-3 |
-    | 2^50 | 2e-2 |
-    | 2^45 | 0.6 |
+`--params-only` prints this plan. Three modes:
+- `none` (default): leveled, one modulus chain deep enough for the whole block (depth
+  ~45). At a 2^50 scale that is log₂ QP ≈ 3100, which passes the 128-bit check at
+  ring 2^17. There is no refresh and no bootstrapping error.
+- `bootstrap`: CKKS bootstrapping between three segments:
+  1. fresh input → the SiLU, softplus and exp outputs;
+  2. the scan → the gated norm's sum of squares;
+  3. the gated norm's 1/√v → out_proj.
 
-  - So the default is 2^59. With ~34 levels that is log₂ Q ≈ 2070, and 128-bit security
-    then needs ring 2^17, as the `he-native-block` probe found.
-- `reencrypt`: the key holder decrypts and re-encrypts. This is the client-aided
-  protocol, not FHE bootstrapping. It needs only depth ~17, so ring 2^16 at 128-bit.
+  Bootstrapping's inputs must lie in [-1, 1], so each tensor is scaled by a fixed bound
+  taken from its polynomial's range. OpenFHE returns a ciphertext unchanged when it still
+  has more levels than a bootstrap would give, so in practice only the gated norm's sum
+  of squares is bootstrapped.
+
+  **That fails on the real weights.** The gated norm's interval spans
+  [8.6e-4, 127.5], a ratio of 1.5e5. Scaled into [-1, 1], the smallest tokens' sums of
+  squares are ~5e-6 of the bound. Bootstrapping's absolute error is larger than that:
+  measured 4e-5 at ring 2^13 and 3.4e-3 at ring 2^17, both with scale 2^59. So v lands
+  below the interval, the degree-2031 series (huge outside [a, b]) overflows, and
+  decryption fails with "approximation error is too high". The program warns at start-up
+  when this applies.
+
+  Measured bootstrapping error against the scaling modulus (ring 2^13, values in
+  [0.03, 0.2]); ring 2^17 was ~100× worse:
+
+  | scale | max abs error |
+  |---|---|
+  | 2^59 | 4e-5 |
+  | 2^55 | 8e-4 |
+  | 2^52 | 5e-3 |
+  | 2^50 | 2e-2 |
+  | 2^45 | 0.6 |
+- `reencrypt`: the key holder decrypts and re-encrypts at the same points. This is the
+  client-aided protocol, not FHE bootstrapping. Depth ~19, so ring 2^16 at 128-bit.
 
 `[refresh] max |error| added` is measured by decrypting before and after each refresh.
 
@@ -197,7 +213,21 @@ difference from `block_poly.py`'s intermediates:
 
 In the bootstrap run the first refresh was skipped because there were enough levels.
 The second refresh bootstrapped the gated norm's sum of squares, adding 4e-5 (in
-[-1, 1] units), and that sets the 1.3e-4.
+[-1, 1] units), and that sets the 1.3e-4. That export's v range was narrow, which is why
+this run passed and the real weights failed (see above).
+
+Real-interval reproduction: the layer-1 random export, with norm_gated replaced by the
+real layer-0 fit (degree 2031 on [8.6e-4, 127.5]).
+
+| mode | result |
+|---|---|
+| `bootstrap` | the same decryption failure as on the cluster |
+| `none` | completes at level 39 of 40 |
+
+In the `none` run:
+- 1/√v is 1.2e-5 off the exact value on the same input, the polynomial's own 16.3 bits.
+- Every other step matches `block_poly.py` to ≤ 4e-7.
+- The block output is 1.6e-4 off the exact block.
 
 Not yet measured: time and memory at ring 2^16/2^17 with 64 tokens.
 - The program prints the key count and estimated size after key generation.
